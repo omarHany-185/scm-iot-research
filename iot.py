@@ -17,7 +17,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.svm import SVC
-from sklearn.metrics import accuracy_score, confusion_matrix, classification_report
+from sklearn.metrics import accuracy_score, confusion_matrix, classification_report, roc_curve, auc
 from sklearn.preprocessing import LabelEncoder
 from imblearn.over_sampling import SMOTE
 import hashlib
@@ -74,13 +74,15 @@ def iot_analysis():
 
         # Sort by timestamp for time series plotting
         iot_df = iot_df.sort_values('Timestamp')
+        iot_df.set_index('Timestamp', inplace=True)
 
-        # Plot Temperature over time
+        # Plot Temperature over time using rolling average to reduce noise
         plt.figure(figsize=(12, 5))
 
         plt.subplot(1, 2, 1)
-        plt.plot(iot_df['Timestamp'], iot_df['Temperature'], 'r-', alpha=0.7)
-        plt.title('Temperature Over Time')
+        rolling_temp = iot_df['Temperature'].dropna().rolling(window=10, min_periods=1).mean()
+        plt.plot(rolling_temp.index, rolling_temp, 'r-', alpha=0.8, linewidth=2)
+        plt.title('Temperature Trend\n(10-Period Rolling Avg)')
         plt.xlabel('Timestamp')
         plt.ylabel('Temperature (°C)')
         plt.xticks(rotation=45)
@@ -88,15 +90,20 @@ def iot_analysis():
 
         # Plot Vibration over time (using as proxy for humidity)
         plt.subplot(1, 2, 2)
-        plt.plot(iot_df['Timestamp'], iot_df['Vibration'], 'b-', alpha=0.7)
-        plt.title('Vibration Over Time (Humidity Proxy)')
+        rolling_vib = iot_df['Vibration'].dropna().rolling(window=10, min_periods=1).mean()
+        plt.plot(rolling_vib.index, rolling_vib, 'b-', alpha=0.8, linewidth=2)
+        plt.title('Vibration Trend (Humidity Proxy)\n(10-Period Rolling Avg)')
         plt.xlabel('Timestamp')
         plt.ylabel('Vibration Level')
         plt.xticks(rotation=45)
         plt.grid(True, alpha=0.3)
 
         plt.tight_layout()
+        plt.savefig('00_time_series_rolling.png', dpi=300, bbox_inches='tight')
         plt.show()
+        
+        # Reset index for further processing
+        iot_df = iot_df.reset_index()
 
         # ========== ENHANCED VISUALIZATIONS FOR RESEARCH PAPER ==========
 
@@ -133,21 +140,23 @@ def iot_analysis():
         plt.show()
 
         # 3. Resource Utilization vs Delivery Efficiency
-        print("📊 Creating Resource Utilization vs Delivery Efficiency scatter...")
+        print("📊 Creating Resource Utilization vs Delivery Efficiency plot...")
         plt.figure(figsize=(10, 6))
-        scatter = plt.scatter(iot_df['Resource_Utilization'], 
-                            iot_df['Delivery_Efficiency'],
-                            c=iot_df['Temperature'],
-                            cmap='coolwarm',
-                            s=100,
-                            alpha=0.6,
-                            edgecolors='black')
+        
+        # Using hexbin for high-density data representation instead of noisy scatter plot
+        hb = plt.hexbin(iot_df['Resource_Utilization'], 
+                        iot_df['Delivery_Efficiency'],
+                        gridsize=20,
+                        cmap='coolwarm',
+                        mincnt=1,
+                        alpha=0.8)
+        
         plt.xlabel('Resource Utilization (%)', fontsize=12)
         plt.ylabel('Delivery Efficiency (%)', fontsize=12)
-        plt.title('Resource Utilization vs Delivery Efficiency\n(colored by Temperature)', fontsize=14)
-        cbar = plt.colorbar(scatter)
-        cbar.set_label('Temperature (°C)', fontsize=11)
-        plt.grid(True, alpha=0.3)
+        plt.title('Resource Utilization vs Delivery Efficiency Density', fontsize=14)
+        cbar = plt.colorbar(hb)
+        cbar.set_label('Count Density', fontsize=11)
+        plt.grid(True, alpha=0.3, linestyle='--')
         plt.tight_layout()
         plt.savefig('02_resource_vs_delivery.png', dpi=300, bbox_inches='tight')
         plt.show()
@@ -178,23 +187,31 @@ def iot_analysis():
 
         print("\n📈 Correlation Matrix:")
         print(correlation_matrix)
+        
+        print("\n🔍 Interpreting Correlation Analysis:")
+        # Interpretation
+        if correlation_matrix.loc['Vibration', 'Downtime_Hours'] > 0.2:
+            print("  - Vibration shows moderate positive correlation with Downtime Hours, confirming its utility as a proxy metric for asset wear.")
+        if correlation_matrix.loc['Resource_Utilization', 'Delivery_Efficiency'] > 0:
+            print("  - A positive correlation between Resource Utilization and Delivery Efficiency suggests good utilization drives better delivery rates.")
+        else:
+            print("  - Resource Utilization does not strongly increase Delivery Efficiency in this dataset.")
 
         # 5. Downtime vs Condition Score
         print("\n📊 Creating Downtime vs Condition Score analysis...")
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
-        # Scatter plot
-        scatter = ax1.scatter(iot_df['Condition_Score'],
-                            iot_df['Downtime_Hours'],
-                            c=iot_df['SupplyChain_Efficiency_Label'],
-                            cmap='viridis',
-                            s=100,
-                            alpha=0.6,
-                            edgecolors='black')
+        # KDE/Hexbin for large density
+        hb2 = ax1.hexbin(iot_df['Condition_Score'],
+                         iot_df['Downtime_Hours'],
+                         gridsize=15,
+                         cmap='viridis',
+                         mincnt=1)
         ax1.set_xlabel('Condition Score', fontsize=11)
         ax1.set_ylabel('Downtime Hours', fontsize=11)
-        ax1.set_title('Downtime vs Condition Score', fontsize=12)
+        ax1.set_title('Downtime vs Condition Score (Density)', fontsize=12)
         ax1.grid(True, alpha=0.3)
+        plt.colorbar(hb2, ax=ax1, label='Density')
 
         # Box plot by efficiency class
         colors = ['#ff6b6b', '#ffd93d', '#6bcf7f']  # Define colors locally
@@ -378,19 +395,33 @@ def ml_backorder_prediction():
 
             # Make predictions on original test set
             y_pred = model.predict(X_test)
+            
+            if hasattr(model, "predict_proba"):
+                y_prob = model.predict_proba(X_test)[:, 1]
+            else:
+                try:
+                    y_prob = model.decision_function(X_test)
+                except AttributeError:
+                    y_prob = [0.5 for _ in range(len(X_test))]
 
             # Calculate metrics
             accuracy = accuracy_score(y_test, y_pred)
             conf_matrix = confusion_matrix(y_test, y_pred)
             class_report = classification_report(y_test, y_pred, output_dict=True)
+            fpr, tpr, _ = roc_curve(y_test, y_prob)
+            roc_auc = auc(fpr, tpr)
 
             results[name] = {
                 'accuracy': accuracy,
                 'confusion_matrix': conf_matrix,
-                'classification_report': class_report
+                'classification_report': class_report,
+                'fpr': fpr,
+                'tpr': tpr,
+                'roc_auc': roc_auc
             }
 
-            print(".4f")
+            print(f"Accuracy: {accuracy:.4f}")
+            print(f"AUC Score: {roc_auc:.4f}")
             print("Confusion Matrix:")
             print(conf_matrix)
             print("\nClassification Report:")
@@ -428,7 +459,24 @@ def ml_backorder_prediction():
         plt.xticks(x + width, metrics)
         plt.legend()
         plt.grid(True, alpha=0.3)
-        plt.savefig('model_comparison.png', dpi=300, bbox_inches='tight')
+        plt.savefig('05_model_comparison_bar.png', dpi=300, bbox_inches='tight')
+        plt.show()
+
+        # Plot ROC curves
+        print("\n📊 Plotting ROC Curves...")
+        plt.figure(figsize=(8, 6))
+        for model_name, res in results.items():
+            plt.plot(res['fpr'], res['tpr'], lw=2, label=f"{model_name} (AUC = {res['roc_auc']:.2f})")
+            
+        plt.plot([0, 1], [0, 1], color='gray', lw=2, linestyle='--')
+        plt.xlim([0.0, 1.0])
+        plt.ylim([0.0, 1.05])
+        plt.xlabel('False Positive Rate', fontsize=12)
+        plt.ylabel('True Positive Rate', fontsize=12)
+        plt.title('Receiver Operating Characteristic (ROC) Curves', fontsize=14)
+        plt.legend(loc="lower right")
+        plt.grid(True, alpha=0.3)
+        plt.savefig('06_roc_curves.png', dpi=300, bbox_inches='tight')
         plt.show()
 
         # Feature importance for Random Forest
@@ -441,6 +489,16 @@ def ml_backorder_prediction():
 
             print("\n🌟 Top 10 Important Features (Random Forest):")
             print(feature_importance.head(10))
+            
+            plt.figure(figsize=(10, 6))
+            top_features = feature_importance.head(15)
+            plt.barh(top_features['feature'][::-1], top_features['importance'][::-1], color='steelblue', edgecolor='black', alpha=0.8)
+            plt.xlabel('Importance Score', fontsize=12)
+            plt.title('Top 15 Feature Importances (Random Forest)', fontsize=14)
+            plt.grid(True, alpha=0.3, axis='x')
+            plt.tight_layout()
+            plt.savefig('07_feature_importance.png', dpi=300, bbox_inches='tight')
+            plt.show()
 
     except Exception as e:
         print(f"❌ Error in ML analysis: {e}")
